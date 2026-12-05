@@ -44,8 +44,24 @@ M4 grid_load_throttler  ──┘                              └────�
   1. `set(playable_station_ids) ∩ set(rejected_station_ids) == ∅`
   2. `set(playable_station_ids) ∪ set(rejected_station_ids) == set(recalled_station_ids)`
   3. `playable_count + rejected_count == recalled_count`
-- 拒绝归因严格按阶段先后唯一归口：`FAULT_BARRIER` → `GRID_THROTTLE` → `CONNECTOR_OOD` / `CONNECTOR_INCOMPATIBLE`。
+- 拒绝归因严格按阶段先后唯一归口：`FAULT_BARRIER` → `GRID_THROTTLE` → `FULL_WINDOW_FAULT` / `FULL_WINDOW_THROTTLE` / `RANGE_UNREACHABLE` → `CONNECTOR_OOD` / `CONNECTOR_INCOMPATIBLE`。
+- 每条台账携带确定性 `idempotency_key`：由不可变请求指纹、所消费的 fault/throttle `epoch+digest` 与最终候选分区派生。同一寻桩请求重试命中同一键时直接回放原台账（`idempotent_replay=true`），禁止二次写入；状态版本变化后键随之变化，产生新台账。
 - 导出文件通过同目录临时文件写入 + `fsync` + `os.replace` 保证原子落盘，并附带 `export_checksum`。
+
+### 2.5 全时段可用性与低电可达边界（FullWindowGuard）
+- 占用窗：对每个候选站按 M6 ETA 预测半开区间 `[arrival_ts, full_charge_ts)`（抵站时刻 → 完充时刻），全部时间戳向上取整到秒，保证窗口不被缩短。
+- 全时段双扫：
+  - M3 故障窗扫：任一硬阻断规则（含 `EMERGENCY_THERMAL_CUTOFF` / `OFFLINE_HEARTBEAT_LOST` / `GRID_RELAY_TRIP` / `SCHEDULED_MAINTENANCE`）与占用窗半开相交即判 `available_full_window=false`，并回传裁剪后的阻断窗明细。
+  - M4 峰荷窗扫：任一馈线限荷计划与占用窗半开相交且功率余量或并发桩位任一配额不满足，即判全时段不可用。
+- 高危断电故障桩（`high_risk_power_cut_actions`：热失控急停 / 心跳离线 / 电网继电器跳闸）在任何模式下都不得占用合规可充名额，低电放宽模式也不例外。
+- 边界裁定（`full_window_guard` 策略）：
+  - 严格模式（`battery_soc_pct > low_soc_threshold_pct`）：占用窗内任何检修或峰荷中断一律剔除，避免“半途白跑”。
+  - 低电放宽模式（`battery_soc_pct <= low_soc_threshold_pct`）：仅保留抵站时刻可用（`arrival_available=true`）且在可达预算内的站点，标记 `LOW_SOC_REACHABLE_FALLBACK`；可达预算 = `(soc - reserve_pct)/100 * capacity / energy_per_km_kwh`，超预算站以 `RANGE_UNREACHABLE` 剔除。低电站点可选集合因此显式收缩，回执必须逐站写清全时段结论与中断窗。
+- 半开边界：阻断规则恰在 `full_charge_ts` 开始时不视为相交（`[start,end)` 精确释放）。
+
+### 2.6 单版本回执与并发一致性
+- 一次管线在共享 SQLite WAL 状态锁内运行，开跑前钉住 `(fault_epoch, fault_digest)` 与 `(throttle_epoch, throttle_digest)` 版本钉。
+- 回执内 M3/M4 即时快照、M3/M4 全时段窗扫、M6 ETA 批次与 M7 台账必须全部引用同一对版本；落账前再次 `assert_epoch_pin`，若并发故障/限荷变更推进了 epoch，则抛出 `StateVersionConflictError`，HTTP 层返回 `409 state_version_conflict`，禁止输出混合版本回执。
 
 ## 3. CLI 与 HTTP API 契约
 
@@ -59,8 +75,9 @@ M4 grid_load_throttler  ──┘                              └────�
 ### 3.2 HTTP API 端点（`python3 -m ev_charger_recall.api`，容器端口 `8000`，宿主机端口 `18209`）
 - `GET /healthz`：健康检查、SQLite WAL 模式与双 epoch 摘要
 - `GET /routes`：路由清单
-- `POST /api/recall`：执行多路召回、履约拦截、ETA 排序与守恒台账落盘
+- `POST /api/recall`：执行多路召回、履约拦截、全时段窗扫与低电可达裁定、ETA 排序与守恒台账落盘；回执包含 `state_version_pin`、`full_window_availability` 与 `idempotent_replay`，并发版本漂移返回 `409`。
 - `POST /api/degraded`：执行退化场景校验集合
 - `GET /api/faults` / `POST /api/faults`：查询与更新故障停服规则
 - `GET /api/throttles` / `POST /api/throttles`：查询与更新电网限荷计划
 - `GET /api/ledger/latest` / `POST /api/ledger/export`：查询最新台账与原子导出 JSON
+- 同一 `query_id` 的重试请求在状态版本不变时复用同一 `idempotency_key`，不重复写入台账。

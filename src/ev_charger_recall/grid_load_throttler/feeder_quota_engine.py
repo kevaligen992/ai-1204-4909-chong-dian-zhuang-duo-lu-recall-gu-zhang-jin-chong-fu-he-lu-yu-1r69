@@ -9,6 +9,8 @@ from ev_charger_recall.grid_load_throttler.contracts import (
     FeederThrottleSchedule,
     FeederThrottleVerdict,
     ThrottleCacheTelemetry,
+    ThrottleWindowBlock,
+    StationThrottleWindowVerdict,
 )
 
 
@@ -168,4 +170,94 @@ class FeederQuotaEngine:
             active_entries=len(self._cache),
             last_seen_epoch=self._last_epoch,
             last_seen_digest=self._last_digest,
+        )
+
+    def _evaluate_schedule_block(
+        self,
+        sch: FeederThrottleSchedule,
+        effective_req_kw: float,
+    ) -> tuple[bool, float, int, str]:
+        """Recompute the dual-dimension quota decision for one schedule (kW headroom + stalls)."""
+        avail_kw = max(0.0, sch.feeder_cap_kw - sch.current_load_kw - self.reserve_margin_kw)
+        rem_stalls = max(0, sch.max_concurrent_stalls - sch.active_stalls)
+        kw_blocked = avail_kw < effective_req_kw
+        stall_blocked = rem_stalls <= 0
+        is_blocked = kw_blocked or stall_blocked
+        if kw_blocked and stall_blocked:
+            reason = "feeder_kw_and_stall_quota_exhausted"
+        elif kw_blocked:
+            reason = "feeder_kw_headroom_below_required"
+        elif stall_blocked:
+            reason = "feeder_concurrent_stall_quota_full"
+        else:
+            reason = "feeder_within_quota"
+        return is_blocked, avail_kw, rem_stalls, reason
+
+    def evaluate_feeder_window(
+        self,
+        station_id: str,
+        feeder_id: str,
+        window_start_ts: int,
+        window_end_ts: int,
+        required_charge_kw: float,
+        schedules: list[FeederThrottleSchedule],
+    ) -> StationThrottleWindowVerdict:
+        """Sweep every feeder schedule across the full arrival-to-full-charge window.
+
+        A schedule that half-open intersects the occupancy window and violates either quota
+        dimension would interrupt charging mid-session, so the station is not full-window
+        available. Arrival-only status drives the relaxed low-SOC boundary.
+        """
+        if window_start_ts >= window_end_ts:
+            raise ValueError(
+                f"Occupancy window for {station_id} must be a non-empty half-open interval "
+                f"[{window_start_ts}, {window_end_ts})"
+            )
+        effective_req_kw = max(self.default_min_charge_kw, float(required_charge_kw))
+        blocks: list[ThrottleWindowBlock] = []
+        for sch in schedules:
+            if sch.feeder_id != feeder_id:
+                continue
+            # Half-open interval intersection: [sch.start, sch.end) ∩ [window_start, window_end)
+            if not (sch.start_ts < window_end_ts and window_start_ts < sch.end_ts):
+                continue
+            lo = max(window_start_ts, sch.start_ts)
+            hi = min(window_end_ts, sch.end_ts)
+            if lo >= hi:
+                continue
+            is_blocked, avail_kw, rem_stalls, reason = self._evaluate_schedule_block(
+                sch, effective_req_kw
+            )
+            if not is_blocked:
+                continue
+            blocks.append(
+                ThrottleWindowBlock(
+                    start_ts=lo,
+                    end_ts=hi,
+                    schedule_id=sch.schedule_id,
+                    feeder_id=feeder_id,
+                    tariff_band=sch.tariff_band,
+                    available_kw=avail_kw,
+                    remaining_stall_quota=rem_stalls,
+                    reason=reason,
+                )
+            )
+
+        blocks.sort(key=lambda b: (b.start_ts, b.end_ts, b.schedule_id))
+        throttled_in_window = bool(blocks)
+        arrival_throttled = any(b.start_ts <= window_start_ts < b.end_ts for b in blocks)
+        if not throttled_in_window:
+            reason = "no_peak_load_quota_violation_in_occupancy_window"
+        else:
+            reason = "peak_load_quota_violation_intersects_occupancy_window"
+        return StationThrottleWindowVerdict(
+            station_id=station_id,
+            feeder_id=feeder_id,
+            window_start_ts=window_start_ts,
+            window_end_ts=window_end_ts,
+            throttled_in_window=throttled_in_window,
+            arrival_throttled=arrival_throttled,
+            available_full_window=not throttled_in_window,
+            blocking_windows=tuple(blocks),
+            reason=reason,
         )

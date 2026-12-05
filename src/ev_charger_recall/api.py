@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ev_charger_recall.cli import EvChargerRecallRuntime
-from ev_charger_recall.core.grid_state_db import load_json_file
+from ev_charger_recall.core.grid_state_db import StateVersionConflictError, load_json_file
 
 ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness, SQLite WAL status, and active state epochs"},
@@ -161,6 +161,16 @@ def dispatch(
             return 200, receipt.to_dict()
 
         return 404, {"error": "route_not_found", "method": verb, "path": clean_path}
+    except StateVersionConflictError as exc:
+        # Concurrent fault/throttle mutation advanced an epoch mid-pipeline; the caller must
+        # retry against the new state version rather than accepting a mixed-version receipt.
+        return 409, {
+            "error": "state_version_conflict",
+            "domain_key": exc.domain_key,
+            "pinned_epoch": exc.pinned_epoch,
+            "current_epoch": exc.current_epoch,
+            "message": str(exc),
+        }
     except (ValueError, KeyError, TypeError) as exc:
         return 400, {"error": type(exc).__name__, "message": str(exc)}
 

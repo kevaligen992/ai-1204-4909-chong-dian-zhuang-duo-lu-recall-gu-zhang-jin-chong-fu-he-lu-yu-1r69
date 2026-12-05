@@ -9,8 +9,22 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+
+class StateVersionConflictError(RuntimeError):
+    """Raised when state epochs change mid-pipeline, so one receipt would mix state versions."""
+
+    def __init__(self, domain_key: str, pinned_epoch: int, current_epoch: int) -> None:
+        super().__init__(
+            f"State version conflict on {domain_key}: receipt pinned epoch {pinned_epoch}, "
+            f"current epoch {current_epoch}; retry with the new state version"
+        )
+        self.domain_key = domain_key
+        self.pinned_epoch = pinned_epoch
+        self.current_epoch = current_epoch
 
 
 def compute_stable_digest(payload: Any) -> str:
@@ -117,6 +131,7 @@ class GridStateDatabase:
 
                 CREATE TABLE IF NOT EXISTS recall_ledgers (
                     ledger_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL DEFAULT '',
                     query_id TEXT NOT NULL,
                     driver_id TEXT NOT NULL,
                     query_ts INTEGER NOT NULL,
@@ -134,6 +149,9 @@ class GridStateDatabase:
                 CREATE INDEX IF NOT EXISTS idx_recall_ledgers_created ON recall_ledgers(created_at DESC);
                 """
             )
+            # Idempotency column/unique index migration runs after table creation so legacy
+            # databases (created without idempotency_key) upgrade before the index is built.
+            self._migrate_ledger_idempotency_key(conn)
             now_ts = int(time.time())
             for domain_key in ("fault_barrier", "grid_throttler"):
                 row = conn.execute(
@@ -148,11 +166,42 @@ class GridStateDatabase:
                         (domain_key, empty_digest, now_ts),
                     )
 
+    def _migrate_ledger_idempotency_key(self, conn: sqlite3.Connection) -> None:
+        """Add the idempotency_key column/unique index when opening a pre-existing database."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(recall_ledgers);").fetchall()}
+        if "idempotency_key" not in cols:
+            conn.execute("ALTER TABLE recall_ledgers ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_recall_ledgers_idempotency "
+            "ON recall_ledgers(idempotency_key) WHERE idempotency_key <> ''"
+        )
+
     def get_journal_mode(self) -> str:
         """Return active SQLite journal mode (expected: wal)."""
         with self._lock, self._connect() as conn:
             row = conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).lower() if row else ""
+
+    @contextmanager
+    def state_lock(self) -> Iterator[None]:
+        """Serialize a full pipeline so concurrent fault/throttle writes cannot interleave.
+
+        All rule/schedule mutations and ledger writes already take the same re-entrant
+        lock, so holding it across the M1->M7 run guarantees a single-version receipt.
+        """
+        with self._lock:
+            yield
+
+    def assert_epoch_pin(self, domain_key: str, pinned_epoch: int, pinned_digest: str) -> None:
+        """Reject the run if a concurrent mutation advanced a state domain after the pin.
+
+        Both the monotonically increasing epoch_version and the content digest must match
+        the snapshot stamped on the in-flight receipt; otherwise the caller receives
+        StateVersionConflictError and must rebuild against the new state version.
+        """
+        current_epoch, current_digest = self.get_epoch(domain_key)
+        if current_epoch != int(pinned_epoch) or current_digest != str(pinned_digest):
+            raise StateVersionConflictError(domain_key, int(pinned_epoch), current_epoch)
 
     def get_epoch(self, domain_key: str) -> tuple[int, str]:
         """Return (epoch_version, state_digest) for a state domain."""
@@ -300,20 +349,49 @@ class GridStateDatabase:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def insert_ledger_record(self, record: dict[str, Any]) -> None:
-        """Persist a recall conservation ledger entry."""
+    def get_ledger_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Return the previously persisted ledger for an idempotency key, if one exists."""
+        if not idempotency_key:
+            return None
         with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM recall_ledgers WHERE idempotency_key = ?",
+                (str(idempotency_key),),
+            ).fetchone()
+            return json.loads(str(row["payload_json"])) if row else None
+
+    def insert_ledger_record(
+        self,
+        record: dict[str, Any],
+        idempotency_key: str = "",
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist a recall ledger idempotently.
+
+        Returns ``(stored_payload, replayed)``. When the idempotency key already exists the
+        original ledger payload is returned untouched (``replayed=True``), so retries of the
+        same station-finding request never write a second ledger row.
+        """
+        key = str(idempotency_key or "")
+        with self._lock, self._connect() as conn:
+            if key:
+                existing = conn.execute(
+                    "SELECT payload_json FROM recall_ledgers WHERE idempotency_key = ?",
+                    (key,),
+                ).fetchone()
+                if existing is not None:
+                    return json.loads(str(existing["payload_json"])), True
             conn.execute(
                 """
                 INSERT OR REPLACE INTO recall_ledgers (
-                    ledger_id, query_id, driver_id, query_ts,
+                    ledger_id, idempotency_key, query_id, driver_id, query_ts,
                     fault_epoch, throttle_epoch, fault_digest, throttle_digest,
                     recalled_count, playable_count, rejected_count, conserved,
                     payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(record["ledger_id"]),
+                    key,
                     str(record["query_id"]),
                     str(record["driver_id"]),
                     int(record["query_ts"]),
@@ -329,6 +407,7 @@ class GridStateDatabase:
                     int(record["created_at"]),
                 ),
             )
+            return dict(record), False
 
     def list_ledger_records(self, limit: int = 20) -> list[dict[str, Any]]:
         """Fetch most recent recall ledger entries."""

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def _ceil_minutes_to_seconds(minutes: float) -> int:
+    """Convert a duration in minutes to whole seconds, rounding up to avoid window shrink."""
+    return int(math.ceil(max(0.0, float(minutes)) * 60.0))
 
 from ev_charger_recall.charger_recall_ledger.service import ChargerRecallLedgerService
 from ev_charger_recall.charging_eta_scorer.service import ChargingEtaScorerService
@@ -97,9 +103,29 @@ class EvChargerRecallRuntime:
         score_overrides: dict[str, dict[str, float]] | None = None,
         enable_ips: bool = True,
     ) -> dict[str, Any]:
-        """Run M1 -> M2 -> M3 & M4 -> M5 -> M6 -> M7 end-to-end and persist conservation ledger."""
+        """Run M1 -> M2 -> M3 & M4 -> M5 -> M6 -> M7 end-to-end and persist conservation ledger.
+
+        The whole run holds the shared SQLite WAL state lock and stamps one fault/throttle
+        version pin, so a single receipt can never mix two state versions under concurrent
+        fault changes. Ledger writes are idempotent: retried identical requests return the
+        original ledger with ``idempotent_replay=True`` and never insert a second row.
+        """
+        with self.db.state_lock():
+            return self._execute_recall_pipeline_locked(raw_query, score_overrides, enable_ips)
+
+    def _execute_recall_pipeline_locked(
+        self,
+        raw_query: dict[str, Any],
+        score_overrides: dict[str, dict[str, float]] | None,
+        enable_ips: bool,
+    ) -> dict[str, Any]:
         catalog = self.get_catalog()
         query = DriverRecallQuery.from_dict(raw_query)
+
+        # Pin the state versions before any domain read; every snapshot in this receipt
+        # must carry these exact epoch/digest pairs.
+        fault_pin = self.fault_barrier.current_epoch()
+        throttle_pin = self.throttler.current_epoch()
 
         # M1: Three-channel corridor / power / history recall ( safe metrics)
         recall_bundle = self.retriever.recall(
@@ -139,8 +165,8 @@ class EvChargerRecallRuntime:
             throttle_snapshot=throttle_snapshot,
         )
 
-        # M6: Queue/derate ETA scoring with automatic upstream digest cache invalidation
-        eta_batch = self.eta_scorer.rank_playable_stations(
+        # M6 pass 1: travel + queue + derated charge ETA (point-in-time state only).
+        eta_timing_batch = self.eta_scorer.rank_playable_stations(
             query=query,
             station_index=recall_bundle.station_index,
             fusion_report=fusion_report,
@@ -149,8 +175,50 @@ class EvChargerRecallRuntime:
             compat_batch=compat_batch,
         )
 
-        # M7: Cross-module candidate conservation ledger (recalled == playable + rejected)
-        ledger_record = self.ledger.record_pipeline_run(
+        # Full-window sweeps across every recalled station's predicted arrival ->
+        # full-charge window, including point-in-time blocked stations, so a high-risk
+        # power-cut fault can never occupy a compliant chargeable slot.
+        occupancy_windows, station_window_feeder = self._build_occupancy_windows(
+            query=query,
+            candidate_station_ids=recalled_ids,
+            station_index=recall_bundle.station_index,
+            fusion_report=fusion_report,
+            fault_snapshot=fault_snapshot,
+            throttle_snapshot=throttle_snapshot,
+        )
+        fault_window_sweep = self.fault_barrier.evaluate_station_windows(occupancy_windows)
+        throttle_window_sweep = self.throttler.evaluate_station_windows(
+            station_windows=station_window_feeder,
+            required_charge_kw=query.required_charge_kw,
+        )
+
+        # M6 pass 2: full-window guard adjudication and low-SOC reachable fallback ranking.
+        eta_batch = self.eta_scorer.rank_playable_stations(
+            query=query,
+            station_index=recall_bundle.station_index,
+            fusion_report=fusion_report,
+            fault_snapshot=fault_snapshot,
+            throttle_snapshot=throttle_snapshot,
+            compat_batch=compat_batch,
+            fault_window_sweep=fault_window_sweep,
+            throttle_window_sweep=throttle_window_sweep,
+        )
+
+        # Single-version receipt: reject the run if any domain mutated after the pin.
+        self.db.assert_epoch_pin("fault_barrier", fault_pin[0], fault_pin[1])
+        self.db.assert_epoch_pin("grid_throttler", throttle_pin[0], throttle_pin[1])
+        self._assert_snapshot_versions(
+            fault_pin=fault_pin,
+            throttle_pin=throttle_pin,
+            fault_snapshot=fault_snapshot,
+            throttle_snapshot=throttle_snapshot,
+            fault_window_sweep=fault_window_sweep,
+            throttle_window_sweep=throttle_window_sweep,
+            eta_batch=eta_batch,
+        )
+
+        # M7: Cross-module candidate conservation ledger (recalled == playable + rejected).
+        ledger_record, idempotent_replay = self.ledger.record_pipeline_run(
             query=query,
             recall_bundle=recall_bundle,
             fault_snapshot=fault_snapshot,
@@ -163,28 +231,138 @@ class EvChargerRecallRuntime:
             "query_id": query.query_id,
             "driver_id": query.driver_id,
             "query_ts": query.query_ts,
+            "state_version_pin": {
+                "fault_epoch": fault_pin[0],
+                "fault_digest": fault_pin[1],
+                "throttle_epoch": throttle_pin[0],
+                "throttle_digest": throttle_pin[1],
+                "single_version_receipt": True,
+            },
+            "idempotent_replay": idempotent_replay,
             "recall_metrics": recall_bundle.metrics.to_dict(),
             "fusion": fusion_report.to_dict(),
             "fault_barrier": {
                 "fault_epoch": fault_snapshot.fault_epoch,
                 "fault_digest": fault_snapshot.fault_digest,
                 "blocked_station_ids": list(fault_snapshot.blocked_station_ids()),
+                "high_risk_power_cut_actions": list(self.fault_barrier.high_risk_actions),
+                "window_sweep": fault_window_sweep.to_dict(),
             },
             "grid_throttler": {
                 "throttle_epoch": throttle_snapshot.throttle_epoch,
                 "throttle_digest": throttle_snapshot.throttle_digest,
                 "throttled_station_ids": list(throttle_snapshot.throttled_station_ids()),
                 "cache_telemetry": throttle_snapshot.cache_telemetry.to_dict(),
+                "window_sweep": throttle_window_sweep.to_dict(),
             },
             "connector_gate": {
                 "eligible_station_ids": list(compat_batch.eligible_station_ids),
                 "compat_rejected_ids": list(compat_batch.compat_rejected_ids),
                 "ood_rejected_ids": list(compat_batch.ood_rejected_ids),
             },
+            "full_window_availability": (
+                eta_batch.full_window_report.to_dict()
+                if eta_batch.full_window_report is not None
+                else None
+            ),
             "playable_chargers": [rec.to_dict() for rec in eta_batch.recommendations],
             "eta_cache_stats": eta_batch.cache_stats.to_dict(),
             "ledger": ledger_record.to_dict(),
         }
+
+    @staticmethod
+    def _assert_snapshot_versions(
+        fault_pin: tuple[int, str],
+        throttle_pin: tuple[int, str],
+        fault_snapshot: Any,
+        throttle_snapshot: Any,
+        fault_window_sweep: Any,
+        throttle_window_sweep: Any,
+        eta_batch: Any,
+    ) -> None:
+        """Ensure every snapshot embedded in the receipt shares one pinned state version."""
+        from ev_charger_recall.core.grid_state_db import StateVersionConflictError
+
+        f_epoch, f_digest = fault_pin
+        fault_epochs = (
+            fault_snapshot.fault_epoch,
+            fault_window_sweep.fault_epoch,
+            eta_batch.fault_epoch,
+        )
+        fault_digests = (
+            fault_snapshot.fault_digest,
+            fault_window_sweep.fault_digest,
+            eta_batch.fault_digest,
+        )
+        if any(ep != f_epoch for ep in fault_epochs) or any(dg != f_digest for dg in fault_digests):
+            raise StateVersionConflictError("fault_barrier", f_epoch, fault_snapshot.fault_epoch)
+
+        t_epoch, t_digest = throttle_pin
+        throttle_epochs = (
+            throttle_snapshot.throttle_epoch,
+            throttle_window_sweep.throttle_epoch,
+            eta_batch.throttle_epoch,
+        )
+        throttle_digests = (
+            throttle_snapshot.throttle_digest,
+            throttle_window_sweep.throttle_digest,
+            eta_batch.throttle_digest,
+        )
+        if any(ep != t_epoch for ep in throttle_epochs) or any(
+            dg != t_digest for dg in throttle_digests
+        ):
+            raise StateVersionConflictError(
+                "grid_throttler", t_epoch, throttle_snapshot.throttle_epoch
+            )
+
+    def _build_occupancy_windows(
+        self,
+        query: Any,
+        candidate_station_ids: tuple[str, ...],
+        station_index: dict[str, Any],
+        fusion_report: Any,
+        fault_snapshot: Any,
+        throttle_snapshot: Any,
+    ) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[tuple[int, int], str]]]:
+        """Derive (arrival_ts, full_charge_ts) windows for every recalled station."""
+        from ev_charger_recall.charging_eta_scorer.full_window_guard import estimate_occupancy_timing
+
+        detour_by_id = {c.station_id: c.detour_km for c in fusion_report.candidates}
+        eta_cfg = self.eta_scorer.config
+        occupancy_windows: dict[str, tuple[int, int]] = {}
+        station_window_feeder: dict[str, tuple[tuple[int, int], str]] = {}
+        for sid in candidate_station_ids:
+            station = station_index.get(sid)
+            if station is None or sid not in detour_by_id:
+                continue
+            fault_v = fault_snapshot.verdicts.get(sid)
+            throttle_v = throttle_snapshot.verdicts.get(sid)
+            derate_ratio = fault_v.effective_derate_ratio if fault_v is not None else 1.0
+            feeder_available_kw = (
+                throttle_v.available_kw if throttle_v is not None else station.rated_kw
+            )
+            timing = estimate_occupancy_timing(
+                query=query,
+                station=station,
+                detour_km=detour_by_id[sid],
+                travel_speed_kmh=eta_cfg.travel_speed_kmh,
+                base_session_minutes=eta_cfg.base_session_minutes,
+                derate_eta_penalty_factor=eta_cfg.derate_eta_penalty_factor,
+                derate_ratio=derate_ratio,
+                feeder_available_kw=feeder_available_kw,
+            )
+            arrival_ts = int(query.query_ts + _ceil_minutes_to_seconds(timing.travel_eta_min))
+            full_charge_ts = int(
+                query.query_ts
+                + _ceil_minutes_to_seconds(
+                    timing.travel_eta_min + timing.queue_wait_min + timing.charge_duration_min
+                )
+            )
+            full_charge_ts = max(full_charge_ts, arrival_ts + 1)
+            window = (arrival_ts, full_charge_ts)
+            occupancy_windows[sid] = window
+            station_window_feeder[sid] = (window, station.feeder_id)
+        return occupancy_windows, station_window_feeder
 
     def run_demo_suite(self) -> dict[str, Any]:
         """Run all normal driver queries from sample_data and summarize results."""

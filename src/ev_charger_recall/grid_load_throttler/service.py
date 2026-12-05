@@ -9,6 +9,7 @@ from ev_charger_recall.grid_load_throttler.contracts import (
     FeederThrottleSchedule,
     GridThrottleSnapshot,
     ThrottleCacheTelemetry,
+    ThrottleWindowSweep,
 )
 from ev_charger_recall.grid_load_throttler.feeder_quota_engine import FeederQuotaEngine
 
@@ -71,6 +72,35 @@ class GridLoadThrottlerService:
             throttle_digest=digest,
             verdicts=verdicts,
             cache_telemetry=self._engine.telemetry(),
+        )
+
+    def evaluate_station_windows(
+        self,
+        station_windows: dict[str, tuple[tuple[int, int], str]],
+        required_charge_kw: float,
+    ) -> ThrottleWindowSweep:
+        """Full-window feeder sweep keyed by station_id -> ((arrival_ts, full_charge_ts), feeder_id).
+
+        Stamped with the same throttle epoch/digest as the point-in-time snapshot so the
+        final receipt never mixes grid state versions.
+        """
+        epoch, digest = self.current_epoch()
+        schedules = self.list_schedules()
+        verdicts = {}
+        for sid in sorted(station_windows):
+            (window_start_ts, window_end_ts), feeder_id = station_windows[sid]
+            verdicts[sid] = self._engine.evaluate_feeder_window(
+                station_id=sid,
+                feeder_id=feeder_id,
+                window_start_ts=int(window_start_ts),
+                window_end_ts=int(window_end_ts),
+                required_charge_kw=float(required_charge_kw),
+                schedules=schedules,
+            )
+        return ThrottleWindowSweep(
+            throttle_epoch=epoch,
+            throttle_digest=digest,
+            verdicts=verdicts,
         )
 
     def cache_telemetry(self) -> ThrottleCacheTelemetry:

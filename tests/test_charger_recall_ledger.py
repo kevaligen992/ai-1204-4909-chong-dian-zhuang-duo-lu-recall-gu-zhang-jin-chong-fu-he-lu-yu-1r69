@@ -129,7 +129,8 @@ class TestChargerRecallLedger(unittest.TestCase):
 
     def test_conservation_exact_partition_across_fault_throttle_ood_and_playable(self) -> None:
         q, recall, fault, throttle, compat, eta = _build_stage_outputs()
-        record = self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta)
+        record, replayed = self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta)
+        self.assertFalse(replayed)
         self.assertTrue(record.conservation.conserved)
         self.assertEqual(record.conservation.recalled_count, 4)
         self.assertEqual(record.conservation.playable_count, 1)
@@ -137,6 +138,19 @@ class TestChargerRecallLedger(unittest.TestCase):
         self.assertEqual(record.rejection_breakdown["FAULT_BARRIER"], 1)
         self.assertEqual(record.rejection_breakdown["GRID_THROTTLE"], 1)
         self.assertEqual(record.rejection_breakdown["CONNECTOR_OOD"], 1)
+        self.assertTrue(record.idempotency_key)
+
+    def test_retry_same_request_returns_same_ledger_without_second_write(self) -> None:
+        """Idempotency: an identical retried station-finding request must not write twice."""
+        q, recall, fault, throttle, compat, eta = _build_stage_outputs()
+        first, replayed_first = self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta)
+        second, replayed_second = self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta)
+        self.assertFalse(replayed_first)
+        self.assertTrue(replayed_second)
+        self.assertEqual(second.ledger_id, first.ledger_id)
+        self.assertEqual(second.idempotency_key, first.idempotency_key)
+        self.assertEqual(second.record_checksum, first.record_checksum)
+        self.assertEqual(len(self.svc.list_recent(limit=10)), 1)
 
     def test_verify_candidate_conservation_detects_missing_and_overlapping_ids(self) -> None:
         missing_res = verify_candidate_conservation(("ST-1", "ST-2"), ("ST-1",), ())
@@ -149,12 +163,13 @@ class TestChargerRecallLedger(unittest.TestCase):
 
     def test_sqlite_wal_persists_and_retrieves_ledger_by_id(self) -> None:
         q, recall, fault, throttle, compat, eta = _build_stage_outputs()
-        record = self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta)
+        record, _ = self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta)
         fetched = self.svc.get_record(record.ledger_id)
         self.assertIsNotNone(fetched)
         self.assertEqual(fetched["record_checksum"], record.record_checksum)
         self.assertEqual(fetched["fault_epoch"], 4)
         self.assertEqual(fetched["throttle_epoch"], 5)
+        self.assertEqual(fetched["idempotency_key"], record.idempotency_key)
 
     def test_atomic_json_export_writes_valid_payload_without_leftover_temp_files(self) -> None:
         q, recall, fault, throttle, compat, eta = _build_stage_outputs()
@@ -175,10 +190,22 @@ class TestChargerRecallLedger(unittest.TestCase):
         self.assertEqual(res.recalled_count, 0)
 
     def test_list_recent_respects_limit_ordering(self) -> None:
+        # Deterministic idempotency keys collapse identical retries; vary the query_ts so
+        # each run produces a distinct ledger row.
         q, recall, fault, throttle, compat, eta = _build_stage_outputs()
-        self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta, created_at=100)
-        self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta, created_at=200)
-        self.svc.record_pipeline_run(q, recall, fault, throttle, compat, eta, created_at=300)
+        for offset in (100, 200, 300):
+            varied = DriverRecallQuery.from_dict(
+                {
+                    "query_id": q.query_id,
+                    "driver_id": q.driver_id,
+                    "query_ts": q.query_ts + offset,
+                    "origin_lat": q.origin_lat,
+                    "origin_lon": q.origin_lon,
+                    "dest_lat": q.dest_lat,
+                    "dest_lon": q.dest_lon,
+                }
+            )
+            self.svc.record_pipeline_run(varied, recall, fault, throttle, compat, eta, created_at=offset)
         recent = self.svc.list_recent(limit=2)
         self.assertEqual(len(recent), 2)
         self.assertEqual(recent[0]["created_at"], 300)

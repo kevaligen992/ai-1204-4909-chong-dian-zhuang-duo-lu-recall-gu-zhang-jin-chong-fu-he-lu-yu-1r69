@@ -35,12 +35,24 @@
       "OFFLINE_HEARTBEAT_LOST",
       "GRID_RELAY_TRIP",
       "SCHEDULED_MAINTENANCE"
+    ],
+    "high_risk_power_cut_actions": [
+      "EMERGENCY_THERMAL_CUTOFF",
+      "OFFLINE_HEARTBEAT_LOST",
+      "GRID_RELAY_TRIP"
     ]
   },
   "grid_throttler": {
     "default_min_charge_kw": 30.0,
     "cache_bucket_seconds": 60,
     "reserve_margin_kw": 15.0
+  },
+  "full_window_guard": {
+    "enabled": true,
+    "low_soc_threshold_pct": 20.0,
+    "low_soc_reserve_pct": 5.0,
+    "low_soc_energy_per_km_kwh": 0.17,
+    "enforce_range_budget": true
   },
   "connector_gate": {
     "calibration_temperature": 1.65,

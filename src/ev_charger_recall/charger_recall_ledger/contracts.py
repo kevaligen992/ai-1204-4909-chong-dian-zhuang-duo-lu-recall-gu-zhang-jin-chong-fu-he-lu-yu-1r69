@@ -69,10 +69,12 @@ class RecallLedgerRecord:
     rejection_breakdown: dict[str, int]
     conservation: ConservationCheckResult
     record_checksum: str
+    idempotency_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ledger_id": self.ledger_id,
+            "idempotency_key": self.idempotency_key,
             "query_id": self.query_id,
             "driver_id": self.driver_id,
             "query_ts": self.query_ts,

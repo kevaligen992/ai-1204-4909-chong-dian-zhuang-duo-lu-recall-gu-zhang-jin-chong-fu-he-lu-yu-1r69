@@ -10,10 +10,23 @@ from ev_charger_recall.charging_eta_scorer.contracts import (
     EtaCacheStats,
     EtaRecommendation,
     EtaScorerConfig,
+    FullWindowGuardReport,
+)
+from ev_charger_recall.charging_eta_scorer.full_window_guard import (
+    FullWindowGuardEngine,
+    StationOccupancyTiming,
+    TIER_FULL_WINDOW,
+    TIER_LOW_SOC_REACHABLE,
 )
 from ev_charger_recall.connector_compat_gate.contracts import ConnectorCompatBatch
-from ev_charger_recall.grid_load_throttler.contracts import GridThrottleSnapshot
-from ev_charger_recall.pile_fault_barrier.contracts import FaultBarrierSnapshot
+from ev_charger_recall.grid_load_throttler.contracts import (
+    GridThrottleSnapshot,
+    ThrottleWindowSweep,
+)
+from ev_charger_recall.pile_fault_barrier.contracts import (
+    FaultBarrierSnapshot,
+    FaultWindowSweep,
+)
 from ev_charger_recall.route_grid_retriever.contracts import (
     DriverRecallQuery,
     StationCatalogEntry,
@@ -58,8 +71,13 @@ def build_eta_cache_key(
 class QueueEtaRanker:
     """Computes travel + queue + charge ETA and invalidates cache on upstream digest changes."""
 
-    def __init__(self, config: EtaScorerConfig) -> None:
+    def __init__(
+        self,
+        config: EtaScorerConfig,
+        guard_engine: FullWindowGuardEngine | None = None,
+    ) -> None:
         self.config = config
+        self._guard_engine = guard_engine
         self._cache: dict[str, tuple[EtaRecommendation, ...]] = {}
         self._active_state_pair: tuple[str, str] | None = None
         self._hits = 0
@@ -81,7 +99,9 @@ class QueueEtaRanker:
         fault_snapshot: FaultBarrierSnapshot,
         throttle_snapshot: GridThrottleSnapshot,
         compat_batch: ConnectorCompatBatch,
-    ) -> tuple[tuple[EtaRecommendation, ...], EtaCacheStats]:
+        fault_window_sweep: FaultWindowSweep | None = None,
+        throttle_window_sweep: ThrottleWindowSweep | None = None,
+    ) -> tuple[tuple[EtaRecommendation, ...], EtaCacheStats, FullWindowGuardReport | None]:
         """Score all eligible charging stations with ETA and composite recommendation score."""
         self._sync_upstream_digests(fault_snapshot.fault_digest, throttle_snapshot.throttle_digest)
         cache_key = build_eta_cache_key(
@@ -96,14 +116,18 @@ class QueueEtaRanker:
         cached = self._cache.get(cache_key)
         if cached is not None:
             self._hits += 1
-            return cached, EtaCacheStats(
-                cache_hits=self._hits,
-                cache_misses=self._misses,
-                digest_invalidations=self._invalidations,
-                cached_entries=len(self._cache),
-                served_from_cache=True,
-                cache_key=cache_key,
+            guard_report = self._apply_full_window_guard(
+                query=query,
+                station_index=station_index,
+                eligible_station_ids=compat_batch.eligible_station_ids,
+                preliminary=cached,
+                fault_window_sweep=fault_window_sweep,
+                throttle_window_sweep=throttle_window_sweep,
             )
+            if guard_report is None:
+                return cached, self._stats(cache_key, served_from_cache=True), None
+            ranked = self._annotate_tiers(cached, guard_report)
+            return ranked, self._stats(cache_key, served_from_cache=True), guard_report
 
         self._misses += 1
         fused_by_id = {c.station_id: c for c in fusion_report.candidates}
@@ -174,7 +198,38 @@ class QueueEtaRanker:
             )
 
         preliminary.sort(key=lambda item: (-item.recommend_score, item.total_eta_min, item.station_id))
-        ranked = tuple(
+        base_ranked = self._assign_ranks(preliminary)
+
+        if len(self._cache) >= self.config.max_cache_entries:
+            self._cache.clear()
+        self._cache[cache_key] = base_ranked
+
+        guard_report = self._apply_full_window_guard(
+            query=query,
+            station_index=station_index,
+            eligible_station_ids=compat_batch.eligible_station_ids,
+            preliminary=base_ranked,
+            fault_window_sweep=fault_window_sweep,
+            throttle_window_sweep=throttle_window_sweep,
+        )
+        if guard_report is None:
+            return base_ranked, self._stats(cache_key, served_from_cache=False), None
+        ranked = self._annotate_tiers(base_ranked, guard_report)
+        return ranked, self._stats(cache_key, served_from_cache=False), guard_report
+
+    def _stats(self, cache_key: str, served_from_cache: bool) -> EtaCacheStats:
+        return EtaCacheStats(
+            cache_hits=self._hits,
+            cache_misses=self._misses,
+            digest_invalidations=self._invalidations,
+            cached_entries=len(self._cache),
+            served_from_cache=served_from_cache,
+            cache_key=cache_key,
+        )
+
+    @staticmethod
+    def _assign_ranks(preliminary: list[EtaRecommendation]) -> tuple[EtaRecommendation, ...]:
+        return tuple(
             EtaRecommendation(
                 station_id=item.station_id,
                 station_name=item.station_name,
@@ -195,15 +250,113 @@ class QueueEtaRanker:
             for idx, item in enumerate(preliminary, start=1)
         )
 
-        if len(self._cache) >= self.config.max_cache_entries:
-            self._cache.clear()
-        self._cache[cache_key] = ranked
+    def _apply_full_window_guard(
+        self,
+        query: DriverRecallQuery,
+        station_index: dict[str, StationCatalogEntry],
+        eligible_station_ids: tuple[str, ...],
+        preliminary: tuple[EtaRecommendation, ...],
+        fault_window_sweep: FaultWindowSweep | None,
+        throttle_window_sweep: ThrottleWindowSweep | None,
+    ) -> FullWindowGuardReport | None:
+        """Run the full-window guard when both epoch-stamped sweeps are supplied."""
+        if (
+            self._guard_engine is None
+            or not self._guard_engine.config.enabled
+            or fault_window_sweep is None
+            or throttle_window_sweep is None
+        ):
+            return None
+        timing_by_id = {
+            rec.station_id: StationOccupancyTiming(
+                station_id=rec.station_id,
+                travel_eta_min=rec.travel_eta_min,
+                queue_wait_min=rec.queue_wait_min,
+                charge_duration_min=rec.charge_duration_min,
+                total_eta_min=rec.total_eta_min,
+            )
+            for rec in preliminary
+        }
+        sweep_ids = tuple(sid for sid in eligible_station_ids if sid in timing_by_id)
+        return self._guard_engine.adjudicate(
+            query=query,
+            station_index=station_index,
+            candidate_station_ids=sweep_ids,
+            occupancy_timing=timing_by_id,
+            fault_sweep=fault_window_sweep,
+            throttle_sweep=throttle_window_sweep,
+        )
 
-        return ranked, EtaCacheStats(
-            cache_hits=self._hits,
-            cache_misses=self._misses,
-            digest_invalidations=self._invalidations,
-            cached_entries=len(self._cache),
-            served_from_cache=False,
-            cache_key=cache_key,
+    @staticmethod
+    def _annotate_tiers(
+        base_ranked: tuple[EtaRecommendation, ...],
+        guard_report: FullWindowGuardReport,
+    ) -> tuple[EtaRecommendation, ...]:
+        """Filter out guard-excluded stations and stamp availability tiers on survivors."""
+        kept: list[EtaRecommendation] = []
+        for rec in base_ranked:
+            verdict = guard_report.verdicts.get(rec.station_id)
+            if verdict is None or verdict.availability_tier == "EXCLUDED_FULL_WINDOW":
+                continue
+            kept.append(
+                EtaRecommendation(
+                    station_id=rec.station_id,
+                    station_name=rec.station_name,
+                    feeder_id=rec.feeder_id,
+                    final_rank=0,
+                    recommend_score=rec.recommend_score,
+                    fused_score=rec.fused_score,
+                    effective_kw=rec.effective_kw,
+                    effective_derate_ratio=rec.effective_derate_ratio,
+                    calibrated_confidence=rec.calibrated_confidence,
+                    travel_eta_min=rec.travel_eta_min,
+                    queue_wait_min=rec.queue_wait_min,
+                    charge_duration_min=rec.charge_duration_min,
+                    total_eta_min=rec.total_eta_min,
+                    free_stalls=rec.free_stalls,
+                    detour_km=rec.detour_km,
+                    availability_tier=verdict.availability_tier,
+                    full_window_available=verdict.full_window_available,
+                    arrival_available=verdict.arrival_available,
+                    high_risk_power_cut=verdict.high_risk_power_cut,
+                    low_soc_reachable=verdict.low_soc_reachable,
+                    occupancy_window_start_ts=verdict.occupancy_window_start_ts,
+                    occupancy_window_end_ts=verdict.occupancy_window_end_ts,
+                )
+            )
+        # Re-rank survivors; full-window compliant stations sort ahead of low-SOC fallback ones.
+        kept.sort(
+            key=lambda item: (
+                0 if item.availability_tier == TIER_FULL_WINDOW else 1,
+                -item.recommend_score,
+                item.total_eta_min,
+                item.station_id,
+            )
+        )
+        return tuple(
+            EtaRecommendation(
+                station_id=item.station_id,
+                station_name=item.station_name,
+                feeder_id=item.feeder_id,
+                final_rank=idx,
+                recommend_score=item.recommend_score,
+                fused_score=item.fused_score,
+                effective_kw=item.effective_kw,
+                effective_derate_ratio=item.effective_derate_ratio,
+                calibrated_confidence=item.calibrated_confidence,
+                travel_eta_min=item.travel_eta_min,
+                queue_wait_min=item.queue_wait_min,
+                charge_duration_min=item.charge_duration_min,
+                total_eta_min=item.total_eta_min,
+                free_stalls=item.free_stalls,
+                detour_km=item.detour_km,
+                availability_tier=item.availability_tier,
+                full_window_available=item.full_window_available,
+                arrival_available=item.arrival_available,
+                high_risk_power_cut=item.high_risk_power_cut,
+                low_soc_reachable=item.low_soc_reachable,
+                occupancy_window_start_ts=item.occupancy_window_start_ts,
+                occupancy_window_end_ts=item.occupancy_window_end_ts,
+            )
+            for idx, item in enumerate(kept, start=1)
         )

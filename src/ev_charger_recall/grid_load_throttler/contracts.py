@@ -118,6 +118,80 @@ class ThrottleCacheTelemetry:
 
 
 @dataclass(frozen=True)
+class ThrottleWindowBlock:
+    """One peak-load schedule whose half-open window intersects the charging occupancy window."""
+
+    start_ts: int
+    end_ts: int
+    schedule_id: str
+    feeder_id: str
+    tariff_band: str
+    available_kw: float
+    remaining_stall_quota: int
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_ts": self.start_ts,
+            "end_ts": self.end_ts,
+            "schedule_id": self.schedule_id,
+            "feeder_id": self.feeder_id,
+            "tariff_band": self.tariff_band,
+            "available_kw": round(self.available_kw, 3),
+            "remaining_stall_quota": self.remaining_stall_quota,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class StationThrottleWindowVerdict:
+    """Full-window feeder availability for one station across its expected occupancy interval."""
+
+    station_id: str
+    feeder_id: str
+    window_start_ts: int
+    window_end_ts: int
+    throttled_in_window: bool
+    arrival_throttled: bool
+    available_full_window: bool
+    blocking_windows: tuple[ThrottleWindowBlock, ...]
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "station_id": self.station_id,
+            "feeder_id": self.feeder_id,
+            "window_start_ts": self.window_start_ts,
+            "window_end_ts": self.window_end_ts,
+            "throttled_in_window": self.throttled_in_window,
+            "arrival_throttled": self.arrival_throttled,
+            "available_full_window": self.available_full_window,
+            "blocking_windows": [w.to_dict() for w in self.blocking_windows],
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class ThrottleWindowSweep:
+    """Batch full-window grid throttle sweep carrying the same throttle epoch/digest as the receipt."""
+
+    throttle_epoch: int
+    throttle_digest: str
+    verdicts: dict[str, StationThrottleWindowVerdict]
+
+    def throttled_window_station_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(sid for sid, v in self.verdicts.items() if v.throttled_in_window))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "throttle_epoch": self.throttle_epoch,
+            "throttle_digest": self.throttle_digest,
+            "throttled_window_station_ids": list(self.throttled_window_station_ids()),
+            "verdicts": {sid: v.to_dict() for sid, v in sorted(self.verdicts.items())},
+        }
+
+
+@dataclass(frozen=True)
 class GridThrottleSnapshot:
     """Batch grid throttling verdict stamped with SQLite WAL throttle epoch and digest."""
 

@@ -60,7 +60,9 @@ class TestE2EEvChargerRecall(unittest.TestCase):
         }
         r1 = self.runtime.execute_recall_pipeline(sample_q)
         r2 = self.runtime.execute_recall_pipeline(sample_q)
-        self.assertTrue(r2["eta_cache_stats"]["served_from_cache"])
+        # Retrying the identical request is idempotent: no second ledger row is written.
+        self.assertTrue(r2["idempotent_replay"])
+        self.assertEqual(r2["ledger"]["ledger_id"], r1["ledger"]["ledger_id"])
         self.assertIn("ST-HZ-004", [p["station_id"] for p in r2["playable_chargers"]])
 
         # Inject an emergency fault on ST-HZ-004 -> fault_epoch bumps, ETA cache invalidates, ST-HZ-004 removed!
@@ -79,10 +81,15 @@ class TestE2EEvChargerRecall(unittest.TestCase):
             ]
         )
         r3 = self.runtime.execute_recall_pipeline(sample_q)
-        self.assertFalse(r3["eta_cache_stats"]["served_from_cache"])
+        # Upstream fault digest shift invalidates the ETA cache (counter advanced at least once).
         self.assertGreaterEqual(r3["eta_cache_stats"]["digest_invalidations"], 1)
         self.assertNotIn("ST-HZ-004", [p["station_id"] for p in r3["playable_chargers"]])
         self.assertIn("ST-HZ-004", r3["fault_barrier"]["blocked_station_ids"])
+        # High-risk power-cut fault is also flagged by the full-window fault sweep.
+        self.assertIn(
+            "ST-HZ-004",
+            r3["fault_barrier"]["window_sweep"]["high_risk_station_ids"],
+        )
         self.assertTrue(r3["ledger"]["conserved"])
 
     def test_cli_demo_degraded_fault_recall_and_ledger_commands(self) -> None:

@@ -15,11 +15,11 @@
 | --- | --- | --- | --- | --- |
 | `route_grid_retriever` | 车主沿途地理网格、快充功率偏好与历史偏好三路召回与空命中安全指标 | 模块门面 `service.py` | `src/ev_charger_recall/route_grid_retriever/contracts.py` `src/ev_charger_recall/route_grid_retriever/corridor_recall_engine.py` `src/ev_charger_recall/route_grid_retriever/service.py` | `tests/test_route_grid_retriever.py` |
 | `station_channel_merger` | 多路异构分数 Welford Z-Score 与分位数校准、RRF 秩融合与 SNIPS 位置偏置纠偏 | 模块门面 `service.py` | `src/ev_charger_recall/station_channel_merger/contracts.py` `src/ev_charger_recall/station_channel_merger/rank_fusion_engine.py` `src/ev_charger_recall/station_channel_merger/service.py` | `tests/test_station_channel_merger.py` |
-| `pile_fault_barrier` | 桩群过温/离线/跳闸/检修停服规则显式优先级裁决与重叠窗口合并（SQLite WAL） | 模块门面 `service.py` | `src/ev_charger_recall/pile_fault_barrier/contracts.py` `src/ev_charger_recall/pile_fault_barrier/outage_arbitrator.py` `src/ev_charger_recall/pile_fault_barrier/service.py` | `tests/test_pile_fault_barrier.py` |
-| `grid_load_throttler` | 电网峰谷半开时段 `[start, end)` 配额拦截与 epoch 指纹缓存失效（SQLite WAL） | 模块门面 `service.py` | `src/ev_charger_recall/grid_load_throttler/contracts.py` `src/ev_charger_recall/grid_load_throttler/feeder_quota_engine.py` `src/ev_charger_recall/grid_load_throttler/service.py` | `tests/test_grid_load_throttler.py` |
+| `pile_fault_barrier` | 桩群过温/离线/跳闸/检修停服规则显式优先级裁决、重叠窗口合并与抵站→完充占用窗全时段故障窗扫（SQLite WAL） | 模块门面 `service.py` | `src/ev_charger_recall/pile_fault_barrier/contracts.py` `src/ev_charger_recall/pile_fault_barrier/outage_arbitrator.py` `src/ev_charger_recall/pile_fault_barrier/service.py` | `tests/test_pile_fault_barrier.py` `tests/test_pile_fault_window_sweep.py` |
+| `grid_load_throttler` | 电网峰谷半开时段 `[start, end)` 配额拦截、epoch 指纹缓存失效与全时段馈线窗扫（SQLite WAL） | 模块门面 `service.py` | `src/ev_charger_recall/grid_load_throttler/contracts.py` `src/ev_charger_recall/grid_load_throttler/feeder_quota_engine.py` `src/ev_charger_recall/grid_load_throttler/service.py` | `tests/test_grid_load_throttler.py` `tests/test_grid_throttle_window_sweep.py` |
 | `connector_compat_gate` | 车型接口协议与电压平台匹配及温度校准置信度/熵 OOD 未知老旧接口拒识 | 模块门面 `service.py` | `src/ev_charger_recall/connector_compat_gate/contracts.py` `src/ev_charger_recall/connector_compat_gate/protocol_calib_gate.py` `src/ev_charger_recall/connector_compat_gate/service.py` | `tests/test_connector_compat_gate.py` |
-| `charging_eta_scorer` | 结合故障降额/限荷余量/接口状态重算行驶+排队+充电总耗时与摘要联动缓存失效 | 模块门面 `service.py` | `src/ev_charger_recall/charging_eta_scorer/contracts.py` `src/ev_charger_recall/charging_eta_scorer/queue_eta_ranker.py` `src/ev_charger_recall/charging_eta_scorer/service.py` | `tests/test_charging_eta_scorer.py` |
-| `charger_recall_ledger` | 跨模块寻桩召回与故障/限荷/接口不兼容剔除守恒台账、SQLite WAL 落盘与原子 JSON 导出 | 模块门面 `service.py` | `src/ev_charger_recall/charger_recall_ledger/contracts.py` `src/ev_charger_recall/charger_recall_ledger/conservation_ledger.py` `src/ev_charger_recall/charger_recall_ledger/service.py` | `tests/test_charger_recall_ledger.py` |
+| `charging_eta_scorer` | 结合故障降额/限荷余量/接口状态重算行驶+排队+充电总耗时、全时段合规与低电可达边界裁定及摘要联动缓存失效 | 模块门面 `service.py` | `src/ev_charger_recall/charging_eta_scorer/contracts.py` `src/ev_charger_recall/charging_eta_scorer/queue_eta_ranker.py` `src/ev_charger_recall/charging_eta_scorer/full_window_guard.py` `src/ev_charger_recall/charging_eta_scorer/service.py` | `tests/test_charging_eta_scorer.py` `tests/test_full_window_guard.py` `tests/test_full_window_e2e.py` |
+| `charger_recall_ledger` | 跨模块寻桩召回与故障/限荷/全时段/接口不兼容剔除守恒台账、确定性幂等键、SQLite WAL 落盘与原子 JSON 导出 | 模块门面 `service.py` | `src/ev_charger_recall/charger_recall_ledger/contracts.py` `src/ev_charger_recall/charger_recall_ledger/conservation_ledger.py` `src/ev_charger_recall/charger_recall_ledger/service.py` | `tests/test_charger_recall_ledger.py` `tests/test_idempotency_version_pin.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -35,10 +35,17 @@
 | 置信度校准与分布外拒识 | 面对未知老旧充电接口协议或模糊低置信度协议打分，执行协议白名单核验 + 温度缩放概率校准与归一化熵 OOD 拒识，避免误配硬件接口 | M5 `connector_compat_gate` | `src/ev_charger_recall/connector_compat_gate/protocol_calib_gate.py:71` | `tests/test_connector_compat_gate.py::TestConnectorCompatGate::test_unknown_legacy_protocol_is_ood_rejected` |
 | 多路异构分数融合与位置纠偏 | 历史偏好通道存在首页高位曝光偏差，采用带下界截断的逆倾向加权（SNIPS）对历史展示位置做纠偏，防止老旧高位桩长期压制低曝光快充新站 | M2 `station_channel_merger` | `src/ev_charger_recall/station_channel_merger/rank_fusion_engine.py:65` | `tests/test_station_channel_merger.py::TestStationChannelMerger::test_position_bias_ips_lifts_underexposed_lower_rank_station` |
 | 版本与参数变更缓存自动失效 | 馈线限荷判定缓存与下游 ETA 排序缓存均以 SHA-256 摘要绑定 `throttle_epoch` / `fault_digest`，规则变更后立即失效旧缓存防止返回过期可用态 | M4 `grid_load_throttler` | `src/ev_charger_recall/grid_load_throttler/feeder_quota_engine.py:64` | `tests/test_grid_load_throttler.py::TestGridLoadThrottler::test_cache_hit_and_instant_invalidation_on_schedule_mutation` |
+| 全时段可用性 vs 低电可达边界 | 严格模式下抵站→完充占用窗内任何检修/峰荷中断即剔除，防止半途白跑；低电模式（SOC ≤ 阈值）放宽为“抵站可用 + 可达预算内”的 `LOW_SOC_REACHABLE_FALLBACK`，可选站点显式收缩并逐站回传全时段结论 | M6 `charging_eta_scorer` | `src/ev_charger_recall/charging_eta_scorer/full_window_guard.py` | `tests/test_full_window_guard.py::TestFullWindowGuardBoundary::test_strict_mode_rejects_station_with_future_maintenance_window` |
+| 高危断电故障桩名额封禁 | 热失控急停/心跳离线/继电器跳闸与占用窗相交即标记 `high_risk_power_cut`，在严格与低电放宽两种模式下都不得进入合规可充名额或低电回退名额 | M3+M6 | `src/ev_charger_recall/pile_fault_barrier/outage_arbitrator.py` `src/ev_charger_recall/charging_eta_scorer/full_window_guard.py` | `tests/test_full_window_guard.py::TestFullWindowGuardBoundary::test_high_risk_power_cut_fault_never_occupies_any_slot` |
+| 单回执单版本状态钉 | 整条管线在共享 WAL 锁内钉住 fault/throttle 版本钉，落账前复验 epoch+digest；并发变更触发 `StateVersionConflictError`（HTTP 409），杜绝混合版本回执 | 运行时 + core | `src/ev_charger_recall/core/grid_state_db.py` `src/ev_charger_recall/cli.py` | `tests/test_idempotency_version_pin.py::TestIdempotencyAndVersionPin::test_concurrent_fault_mutation_trips_epoch_pin_and_returns_409` |
+| 寻桩重试幂等台账 | 台账 `idempotency_key` 由请求指纹+状态版本+候选分区确定性派生，同一请求重试回放原记录且不产生第二行，状态变更后才生成新键新行 | M7 `charger_recall_ledger` | `src/ev_charger_recall/charger_recall_ledger/conservation_ledger.py` `src/ev_charger_recall/core/grid_state_db.py` | `tests/test_idempotency_version_pin.py::TestIdempotencyAndVersionPin::test_retry_writes_ledger_once_and_returns_same_record` |
 
 ## 4. 核心不变式与一致性约束
 
 - **版本与缓存一致性**：每次策略、词典、特征契约或权限配置发生发布或回滚，均生成确定性配置指纹并同步失效关联子系统缓存。
+- **单回执单版本**：同一次寻桩回执中的即时快照、全时段窗扫、ETA 批次与台账只能引用同一对 fault/throttle `epoch+digest`；并发写入推进版本后，在途回执以 `StateVersionConflictError` 失败而非混合版本输出。
+- **重试幂等**：同一寻桩请求在同一状态版本下重试只允许一条台账行，依靠唯一 `idempotency_key` 在 SQLite WAL 内去重。
+- **全时段边界显式化**：严格全时段校验优先保证不半途白跑；仅对低电车辆开放“抵站可用 + 可达预算”回退层，且高危断电故障在任何层都永久封禁。
 - **并发写原子性**：所有状态切换均在 SQLite WAL 事务内执行版本校验与原子落盘，过期提交直接拒绝并保留错误码。
 - **数值与边界稳定性**：概率归一化、方差归约与空集指标计算均经过极端值保护，确保无 `NaN` / `Inf` 或除零异常。
 

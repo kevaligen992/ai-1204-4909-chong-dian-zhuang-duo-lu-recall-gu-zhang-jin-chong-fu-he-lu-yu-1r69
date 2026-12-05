@@ -8,6 +8,7 @@ from ev_charger_recall.core.grid_state_db import GridStateDatabase
 from ev_charger_recall.pile_fault_barrier.contracts import (
     FaultBarrierSnapshot,
     FaultRuleRecord,
+    FaultWindowSweep,
 )
 from ev_charger_recall.pile_fault_barrier.outage_arbitrator import (
     OutageArbitrator,
@@ -28,7 +29,16 @@ class PileFaultBarrierService:
         self._arbitrator = OutageArbitrator(
             priority_order=cfg.get("priority_order"),
             hard_block_actions=set(cfg["hard_block_actions"]) if "hard_block_actions" in cfg else None,
+            high_risk_power_cut_actions=(
+                set(cfg["high_risk_power_cut_actions"])
+                if "high_risk_power_cut_actions" in cfg
+                else None
+            ),
         )
+
+    @property
+    def high_risk_actions(self) -> frozenset[str]:
+        return self._arbitrator.high_risk_actions
 
     def register_rules(self, raw_rules: list[dict[str, Any]]) -> tuple[int, str]:
         """Validate half-open fault rules, persist into SQLite WAL, and advance fault epoch."""
@@ -67,6 +77,33 @@ class PileFaultBarrierService:
             query_ts=int(query_ts),
             fault_epoch=epoch,
             fault_digest=digest,
+            verdicts=verdicts,
+        )
+
+    def evaluate_station_windows(
+        self,
+        occupancy_windows: dict[str, tuple[int, int]],
+    ) -> FaultWindowSweep:
+        """Full-window fault sweep over each station's (arrival_ts, full_charge_ts) window.
+
+        Stamped with the same fault epoch/digest as the point-in-time snapshot so the final
+        receipt can never mix two fault state versions.
+        """
+        epoch, digest = self.current_epoch()
+        all_rules = self.list_rules()
+        verdicts = {}
+        for sid in sorted(occupancy_windows):
+            window_start_ts, window_end_ts = occupancy_windows[sid]
+            verdicts[sid] = self._arbitrator.evaluate_station_window(
+                station_id=sid,
+                rules=all_rules,
+                window_start_ts=int(window_start_ts),
+                window_end_ts=int(window_end_ts),
+            )
+        return FaultWindowSweep(
+            fault_epoch=epoch,
+            fault_digest=digest,
+            high_risk_actions=tuple(sorted(self._arbitrator.high_risk_actions)),
             verdicts=verdicts,
         )
 

@@ -7,11 +7,19 @@ from typing import Any
 from ev_charger_recall.charging_eta_scorer.contracts import (
     ChargingEtaBatch,
     EtaScorerConfig,
+    FullWindowGuardConfig,
 )
+from ev_charger_recall.charging_eta_scorer.full_window_guard import FullWindowGuardEngine
 from ev_charger_recall.charging_eta_scorer.queue_eta_ranker import QueueEtaRanker
 from ev_charger_recall.connector_compat_gate.contracts import ConnectorCompatBatch
-from ev_charger_recall.grid_load_throttler.contracts import GridThrottleSnapshot
-from ev_charger_recall.pile_fault_barrier.contracts import FaultBarrierSnapshot
+from ev_charger_recall.grid_load_throttler.contracts import (
+    GridThrottleSnapshot,
+    ThrottleWindowSweep,
+)
+from ev_charger_recall.pile_fault_barrier.contracts import (
+    FaultBarrierSnapshot,
+    FaultWindowSweep,
+)
 from ev_charger_recall.route_grid_retriever.contracts import (
     DriverRecallQuery,
     StationCatalogEntry,
@@ -24,7 +32,9 @@ class ChargingEtaScorerService:
 
     def __init__(self, policy: dict[str, Any] | None = None) -> None:
         self.config = EtaScorerConfig.from_policy(policy)
-        self._ranker = QueueEtaRanker(self.config)
+        self.guard_config = FullWindowGuardConfig.from_policy(policy)
+        self._guard_engine = FullWindowGuardEngine(self.guard_config)
+        self._ranker = QueueEtaRanker(self.config, guard_engine=self._guard_engine)
 
     def rank_playable_stations(
         self,
@@ -34,15 +44,19 @@ class ChargingEtaScorerService:
         fault_snapshot: FaultBarrierSnapshot,
         throttle_snapshot: GridThrottleSnapshot,
         compat_batch: ConnectorCompatBatch,
+        fault_window_sweep: FaultWindowSweep | None = None,
+        throttle_window_sweep: ThrottleWindowSweep | None = None,
     ) -> ChargingEtaBatch:
         """Compute final playable charger rankings with automatic fault/throttle cache invalidation."""
-        recommendations, cache_stats = self._ranker.score_and_rank(
+        recommendations, cache_stats, guard_report = self._ranker.score_and_rank(
             query=query,
             station_index=station_index,
             fusion_report=fusion_report,
             fault_snapshot=fault_snapshot,
             throttle_snapshot=throttle_snapshot,
             compat_batch=compat_batch,
+            fault_window_sweep=fault_window_sweep,
+            throttle_window_sweep=throttle_window_sweep,
         )
         return ChargingEtaBatch(
             query_id=query.query_id,
@@ -52,6 +66,7 @@ class ChargingEtaScorerService:
             throttle_digest=throttle_snapshot.throttle_digest,
             recommendations=recommendations,
             cache_stats=cache_stats,
+            full_window_report=guard_report,
         )
 
     def summarize_top_eta(self, batch: ChargingEtaBatch) -> dict[str, Any]:

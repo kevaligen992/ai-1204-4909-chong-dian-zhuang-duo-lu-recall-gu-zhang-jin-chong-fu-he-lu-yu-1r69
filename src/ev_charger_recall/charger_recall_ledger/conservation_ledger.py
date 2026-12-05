@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-import uuid
 
 from ev_charger_recall.charger_recall_ledger.contracts import (
     ConservationCheckResult,
@@ -19,6 +18,67 @@ from ev_charger_recall.route_grid_retriever.contracts import (
     DriverRecallQuery,
     RecallChannelBundle,
 )
+
+# Rejection stages are evaluated in strict precedence; the full-window guard (M6) runs after
+# point-in-time gates (M3/M4/M5) and before ledger persistence.
+KNOWN_REJECTION_STAGES: tuple[str, ...] = (
+    "FAULT_BARRIER",
+    "GRID_THROTTLE",
+    "FULL_WINDOW_FAULT",
+    "FULL_WINDOW_THROTTLE",
+    "RANGE_UNREACHABLE",
+    "CONNECTOR_OOD",
+    "CONNECTOR_INCOMPATIBLE",
+)
+
+
+def build_pipeline_idempotency_key(
+    query: DriverRecallQuery,
+    recalled_ids: tuple[str, ...],
+    playable_ids: tuple[str, ...],
+    rejected_tickets: tuple[RejectedStationTicket, ...],
+    fault_epoch: int,
+    throttle_epoch: int,
+    fault_digest: str,
+    throttle_digest: str,
+) -> str:
+    """Derive a deterministic idempotency key so retried requests never write twice.
+
+    The key binds the immutable query fingerprint, the exact state versions consumed, and
+    the resulting candidate partition. Identical retries therefore resolve to the same key
+    even though wall-clock ``created_at`` differs, while any state change yields a new key.
+    """
+    query_fingerprint = {
+        "query_id": query.query_id,
+        "driver_id": query.driver_id,
+        "query_ts": query.query_ts,
+        "origin": [query.origin_lat, query.origin_lon],
+        "dest": [query.dest_lat, query.dest_lon],
+        "corridor_radius_km": query.corridor_radius_km,
+        "preferred_min_kw": query.preferred_min_kw,
+        "required_charge_kw": query.required_charge_kw,
+        "battery": [
+            query.battery_soc_pct,
+            query.target_soc_pct,
+            query.battery_capacity_kwh,
+        ],
+        "vehicle_voltage_v": query.vehicle_voltage_v,
+        "connector_protocol": query.connector_protocol,
+        "history_station_ids": list(query.history_station_ids),
+    }
+    material = {
+        "query": query_fingerprint,
+        "state": {
+            "fault_epoch": int(fault_epoch),
+            "throttle_epoch": int(throttle_epoch),
+            "fault_digest": str(fault_digest),
+            "throttle_digest": str(throttle_digest),
+        },
+        "recalled": list(recalled_ids),
+        "playable": list(playable_ids),
+        "rejected": [t.to_dict() for t in rejected_tickets],
+    }
+    return compute_stable_digest(material)
 
 
 def verify_candidate_conservation(
@@ -81,19 +141,17 @@ class ConservationLedgerBuilder:
         recalled_ids = tuple(sorted(set(recall_bundle.unique_station_ids)))
         playable_ids = tuple(rec.station_id for rec in eta_batch.recommendations)
         playable_set = set(playable_ids)
+        guard_report = eta_batch.full_window_report
+        guard_verdicts = guard_report.verdicts if guard_report is not None else {}
 
         rejected_tickets: list[RejectedStationTicket] = []
-        breakdown: dict[str, int] = {
-            "FAULT_BARRIER": 0,
-            "GRID_THROTTLE": 0,
-            "CONNECTOR_OOD": 0,
-            "CONNECTOR_INCOMPATIBLE": 0,
-        }
+        breakdown: dict[str, int] = {stage: 0 for stage in KNOWN_REJECTION_STAGES}
 
         for sid in recalled_ids:
             if sid in playable_set:
                 continue
 
+            # Stage 1: point-in-time hard fault barrier (includes high-risk power-cut faults).
             fault_v = fault_snapshot.verdicts.get(sid)
             if fault_v is not None and fault_v.blocked:
                 ticket = RejectedStationTicket(
@@ -107,6 +165,7 @@ class ConservationLedgerBuilder:
                 breakdown["FAULT_BARRIER"] += 1
                 continue
 
+            # Stage 2: point-in-time peak-load feeder throttle.
             throttle_v = throttle_snapshot.verdicts.get(sid)
             if throttle_v is not None and throttle_v.throttled:
                 ticket = RejectedStationTicket(
@@ -120,6 +179,26 @@ class ConservationLedgerBuilder:
                 breakdown["GRID_THROTTLE"] += 1
                 continue
 
+            # Stage 3: full-window guard (arrival -> full-charge) adjudicated inside M6.
+            guard_v = guard_verdicts.get(sid)
+            if guard_v is not None and guard_v.availability_tier == "EXCLUDED_FULL_WINDOW":
+                stage, epoch_ref = self._guard_stage_and_epoch(
+                    guard_v.decision_code,
+                    fault_snapshot,
+                    throttle_snapshot,
+                )
+                ticket = RejectedStationTicket(
+                    station_id=sid,
+                    rejection_stage=stage,
+                    reason_code=guard_v.decision_code,
+                    detail=guard_v.reason,
+                    epoch_ref=epoch_ref,
+                )
+                rejected_tickets.append(ticket)
+                breakdown[stage] += 1
+                continue
+
+            # Stage 4: connector OOD / hardware compatibility gate.
             compat_v = compat_batch.verdicts.get(sid)
             if compat_v is not None and not compat_v.compatible:
                 stage = "CONNECTOR_OOD" if compat_v.ood_rejected else "CONNECTOR_INCOMPATIBLE"
@@ -152,10 +231,22 @@ class ConservationLedgerBuilder:
             rejected_ids=rejected_ids,
         )
         now_ts = int(time.time()) if created_at is None else int(created_at)
-        ledger_id = f"LDG-{query.query_id}-{uuid.uuid4().hex[:8].upper()}"
+        idempotency_key = build_pipeline_idempotency_key(
+            query=query,
+            recalled_ids=recalled_ids,
+            playable_ids=playable_ids,
+            rejected_tickets=tuple(rejected_tickets),
+            fault_epoch=fault_snapshot.fault_epoch,
+            throttle_epoch=throttle_snapshot.throttle_epoch,
+            fault_digest=fault_snapshot.fault_digest,
+            throttle_digest=throttle_snapshot.throttle_digest,
+        )
+        # Deterministic ledger id derived from the idempotency key keeps retries identical.
+        ledger_id = f"LDG-{query.query_id}-{idempotency_key[:12].upper()}"
 
         checksum_material = {
             "ledger_id": ledger_id,
+            "idempotency_key": idempotency_key,
             "query_id": query.query_id,
             "fault_epoch": fault_snapshot.fault_epoch,
             "throttle_epoch": throttle_snapshot.throttle_epoch,
@@ -184,4 +275,23 @@ class ConservationLedgerBuilder:
             rejection_breakdown=breakdown,
             conservation=conservation,
             record_checksum=checksum,
+            idempotency_key=idempotency_key,
         )
+
+    @staticmethod
+    def _guard_stage_and_epoch(
+        decision_code: str,
+        fault_snapshot: FaultBarrierSnapshot,
+        throttle_snapshot: GridThrottleSnapshot,
+    ) -> tuple[str, int]:
+        """Map a full-window guard decision code to its unique ledger rejection stage."""
+        if decision_code in (
+            "HIGH_RISK_POWER_CUT_FAULT",
+            "FULL_WINDOW_MAINTENANCE_FAULT",
+            "FULL_WINDOW_HARD_FAULT",
+        ):
+            return "FULL_WINDOW_FAULT", fault_snapshot.fault_epoch
+        if decision_code == "FULL_WINDOW_PEAK_LOAD_THROTTLE":
+            return "FULL_WINDOW_THROTTLE", throttle_snapshot.throttle_epoch
+        # RANGE_UNREACHABLE and any future guard code fall back to the range stage.
+        return "RANGE_UNREACHABLE", fault_snapshot.fault_epoch

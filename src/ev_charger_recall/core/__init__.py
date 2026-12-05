@@ -2,6 +2,7 @@
 
 from ev_charger_recall.core.grid_state_db import (
     GridStateDatabase,
+    StateVersionConflictError,
     atomic_write_json,
     compute_stable_digest,
     load_json_file,
@@ -10,6 +11,7 @@ from ev_charger_recall.core.grid_state_db import (
 
 __all__ = [
     "GridStateDatabase",
+    "StateVersionConflictError",
     "atomic_write_json",
     "compute_stable_digest",
     "load_json_file",

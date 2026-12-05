@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from ev_charger_recall.pile_fault_barrier.contracts import (
     FaultRuleRecord,
+    FaultWindowBlock,
     MergedOutageWindow,
     StationFaultVerdict,
+    StationFaultWindowVerdict,
 )
 
 DEFAULT_PRIORITY_ORDER: dict[str, int] = {
@@ -25,6 +27,33 @@ DEFAULT_HARD_BLOCK_ACTIONS: frozenset[str] = frozenset(
         "SCHEDULED_MAINTENANCE",
     }
 )
+
+# High-risk power-cut faults are never allowed to occupy a compliant chargeable slot,
+# even under the low-SOC relaxed reachability boundary.
+DEFAULT_HIGH_RISK_POWER_CUT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "EMERGENCY_THERMAL_CUTOFF",
+        "OFFLINE_HEARTBEAT_LOST",
+        "GRID_RELAY_TRIP",
+    }
+)
+
+
+def half_open_intersects(start_a: int, end_a: int, start_b: int, end_b: int) -> bool:
+    """Return True when two half-open [start, end) intervals share any second."""
+    return start_a < end_b and start_b < end_a
+
+
+def clipped_window(
+    window_start: int,
+    window_end: int,
+    rule_start: int,
+    rule_end: int,
+) -> tuple[int, int] | None:
+    """Clip a rule window onto an occupancy window, preserving half-open semantics."""
+    lo = max(window_start, rule_start)
+    hi = min(window_end, rule_end)
+    return (lo, hi) if lo < hi else None
 
 
 def merge_outage_intervals(rules: list[FaultRuleRecord]) -> tuple[MergedOutageWindow, ...]:
@@ -74,6 +103,7 @@ class OutageArbitrator:
         self,
         priority_order: dict[str, int] | None = None,
         hard_block_actions: set[str] | frozenset[str] | None = None,
+        high_risk_power_cut_actions: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.priority_order = dict(DEFAULT_PRIORITY_ORDER)
         if priority_order:
@@ -84,6 +114,15 @@ class OutageArbitrator:
             if hard_block_actions is not None
             else DEFAULT_HARD_BLOCK_ACTIONS
         )
+        self.high_risk_power_cut_actions = (
+            frozenset(high_risk_power_cut_actions)
+            if high_risk_power_cut_actions is not None
+            else DEFAULT_HIGH_RISK_POWER_CUT_ACTIONS
+        )
+
+    @property
+    def high_risk_actions(self) -> frozenset[str]:
+        return self.high_risk_power_cut_actions
 
     def action_priority(self, action: str) -> int:
         """Resolve explicit priority weight for a fault action."""
@@ -155,4 +194,79 @@ class OutageArbitrator:
             merged_outage_windows=merged_windows,
             merged_outage_seconds=merged_seconds,
             reason=winner.reason or winner.action,
+        )
+
+    def evaluate_station_window(
+        self,
+        station_id: str,
+        rules: list[FaultRuleRecord],
+        window_start_ts: int,
+        window_end_ts: int,
+    ) -> StationFaultWindowVerdict:
+        """Sweep every hard-block fault rule across the full occupancy window.
+
+        ``window_start_ts`` is the predicted arrival instant and ``window_end_ts`` is the
+        predicted full-charge instant. A rule half-open intersecting the window means the
+        driver would be stranded mid-session; high-risk power-cut rules additionally forbid
+        the station from any compliant slot regardless of the relaxed low-SOC boundary.
+        """
+        if window_start_ts >= window_end_ts:
+            raise ValueError(
+                f"Occupancy window for {station_id} must be a non-empty half-open interval "
+                f"[{window_start_ts}, {window_end_ts})"
+            )
+        station_rules = [r for r in rules if r.station_id == station_id]
+        blocks: list[FaultWindowBlock] = []
+        for rule in station_rules:
+            if rule.action not in self.hard_block_actions:
+                continue
+            clipped = clipped_window(
+                window_start_ts,
+                window_end_ts,
+                rule.start_ts,
+                rule.end_ts,
+            )
+            if clipped is None:
+                continue
+            lo, hi = clipped
+            high_risk = rule.action in self.high_risk_power_cut_actions
+            blocks.append(
+                FaultWindowBlock(
+                    start_ts=lo,
+                    end_ts=hi,
+                    action=rule.action,
+                    rule_id=rule.rule_id,
+                    severity=rule.severity,
+                    reason=rule.reason,
+                    high_risk_power_cut=high_risk,
+                )
+            )
+
+        blocks.sort(key=lambda b: (b.start_ts, b.end_ts, b.rule_id))
+        high_risk = any(b.high_risk_power_cut for b in blocks)
+        maintenance = any(b.action == "SCHEDULED_MAINTENANCE" for b in blocks)
+        hard_intersects = bool(blocks)
+        # Arrival availability uses strict half-open membership at the arrival instant only.
+        arrival_blocked = any(b.start_ts <= window_start_ts < b.end_ts for b in blocks)
+
+        if not hard_intersects:
+            reason = "no_hard_fault_intersects_occupancy_window"
+        elif high_risk:
+            reason = "high_risk_power_cut_fault_intersects_occupancy_window"
+        elif maintenance:
+            reason = "scheduled_maintenance_intersects_occupancy_window"
+        else:
+            reason = "hard_fault_intersects_occupancy_window"
+
+        return StationFaultWindowVerdict(
+            station_id=station_id,
+            window_start_ts=window_start_ts,
+            window_end_ts=window_end_ts,
+            high_risk_power_cut=high_risk,
+            hard_block_intersects=hard_intersects,
+            maintenance_intersects=maintenance,
+            blocking_windows=tuple(blocks),
+            available_full_window=not hard_intersects,
+            arrival_available=not arrival_blocked,
+            reason=reason,
         )

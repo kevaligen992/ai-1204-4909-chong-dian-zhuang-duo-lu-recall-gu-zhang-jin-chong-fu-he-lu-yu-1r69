@@ -112,6 +112,82 @@ class StationFaultVerdict:
 
 
 @dataclass(frozen=True)
+class FaultWindowBlock:
+    """One hard-block outage interval intersecting a vehicle's arrival-to-full-charge window."""
+
+    start_ts: int
+    end_ts: int
+    action: str
+    rule_id: str
+    severity: int
+    reason: str
+    high_risk_power_cut: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_ts": self.start_ts,
+            "end_ts": self.end_ts,
+            "action": self.action,
+            "rule_id": self.rule_id,
+            "severity": self.severity,
+            "reason": self.reason,
+            "high_risk_power_cut": self.high_risk_power_cut,
+        }
+
+
+@dataclass(frozen=True)
+class StationFaultWindowVerdict:
+    """Full-window fault availability for one station across its expected occupancy interval."""
+
+    station_id: str
+    window_start_ts: int
+    window_end_ts: int
+    high_risk_power_cut: bool
+    hard_block_intersects: bool
+    maintenance_intersects: bool
+    blocking_windows: tuple[FaultWindowBlock, ...]
+    available_full_window: bool
+    arrival_available: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "station_id": self.station_id,
+            "window_start_ts": self.window_start_ts,
+            "window_end_ts": self.window_end_ts,
+            "high_risk_power_cut": self.high_risk_power_cut,
+            "hard_block_intersects": self.hard_block_intersects,
+            "maintenance_intersects": self.maintenance_intersects,
+            "blocking_windows": [w.to_dict() for w in self.blocking_windows],
+            "available_full_window": self.available_full_window,
+            "arrival_available": self.arrival_available,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class FaultWindowSweep:
+    """Batch full-window fault sweep stamped with the same fault epoch/digest as the receipt."""
+
+    fault_epoch: int
+    fault_digest: str
+    high_risk_actions: tuple[str, ...]
+    verdicts: dict[str, StationFaultWindowVerdict]
+
+    def high_risk_station_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(sid for sid, v in self.verdicts.items() if v.high_risk_power_cut))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fault_epoch": self.fault_epoch,
+            "fault_digest": self.fault_digest,
+            "high_risk_actions": list(self.high_risk_actions),
+            "high_risk_station_ids": list(self.high_risk_station_ids()),
+            "verdicts": {sid: v.to_dict() for sid, v in sorted(self.verdicts.items())},
+        }
+
+
+@dataclass(frozen=True)
 class FaultBarrierSnapshot:
     """Batch fault evaluation result stamped with SQLite WAL fault epoch and digest."""
 
